@@ -3,6 +3,7 @@ import os
 import random
 import re
 import time
+import urllib.request
 from collections import defaultdict
 from datetime import timedelta
 from pathlib import Path
@@ -19,33 +20,111 @@ GUARD_CHANNEL_ID = int(os.getenv("GUARD_CHANNEL_ID", "1570087256050507956"))
 LOG_CHANNEL_ID = int(os.getenv("LOG_CHANNEL_ID", "0"))
 AUTO_ROLE_ID = int(os.getenv("AUTO_ROLE_ID", "0"))
 
-with (BASE_DIR / "guard_config.json").open("r", encoding="utf-8") as file:
+# Папка з даними, які змінюються під час роботи бота.
+# На хостингу вкажи DATA_DIR=/data і підключи постійний том до /data.
+_data_dir = os.getenv("DATA_DIR", "").strip()
+DATA_DIR = Path(_data_dir) if _data_dir else BASE_DIR
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+# Слова для генератора ніків (окремий файл, НЕ конфіг фільтра).
+with (BASE_DIR / "words.json").open("r", encoding="utf-8") as file:
     WORDS = json.load(file)
 
-GUARD_CONFIG_PATH = BASE_DIR / "guard_config.json"
+GUARD_CONFIG_PATH = DATA_DIR / "guard_config.json"
+BUNDLED_CONFIG_PATH = BASE_DIR / "guard_config.json"
+
+# Необов'язкове збереження конфігурації в Upstash Redis (для хостингів без тому).
+REDIS_URL = os.getenv("UPSTASH_REDIS_REST_URL", "").rstrip("/")
+REDIS_TOKEN = os.getenv("UPSTASH_REDIS_REST_TOKEN", "")
+REDIS_KEY = "nick_guard_config"
+
+DEFAULT_CONFIG = {
+    "forbidden_words": [],
+    "smart_filter": True,
+    "block_links": True,
+    "block_invites": True,
+    "max_caps_percent": 80,
+    "min_caps_length": 8,
+    "spam_messages_limit": 5,
+    "spam_seconds_window": 6,
+    "max_warnings": 3,
+    "mute_minutes_on_max_warnings": 10,
+}
+
+
+def _redis_request(commands: list[list]) -> list | None:
+    if not (REDIS_URL and REDIS_TOKEN):
+        return None
+    request = urllib.request.Request(
+        f"{REDIS_URL}/pipeline",
+        data=json.dumps(commands).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {REDIS_TOKEN}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except Exception as error:
+        print(f"Не вдалося звернутися до Redis: {error}")
+        return None
+
+
+def redis_get_config() -> dict | None:
+    result = _redis_request([["GET", REDIS_KEY]])
+    if not result or not isinstance(result[0], dict):
+        return None
+    raw = result[0].get("result")
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def redis_set_config(config: dict) -> None:
+    _redis_request([["SET", REDIS_KEY, json.dumps(config, ensure_ascii=False)]])
 
 
 def load_guard_config() -> dict:
+    # 1. Redis (якщо налаштований) — головне джерело.
+    config = redis_get_config()
+    if config is not None:
+        return config
+
+    # 2. Локальний файл на постійному томі.
     if GUARD_CONFIG_PATH.exists():
-        with GUARD_CONFIG_PATH.open("r", encoding="utf-8") as f:
-            return json.load(f)
-    return {
-        "forbidden_words": [],
-        "smart_filter": True,
-        "block_links": True,
-        "block_invites": True,
-        "max_caps_percent": 80,
-        "min_caps_length": 8,
-        "spam_messages_limit": 5,
-        "spam_seconds_window": 6,
-        "max_warnings": 3,
-        "mute_minutes_on_max_warnings": 10,
-    }
+        try:
+            with GUARD_CONFIG_PATH.open("r", encoding="utf-8") as f:
+                config = json.load(f)
+            if isinstance(config, dict):
+                if REDIS_URL and REDIS_TOKEN:
+                    redis_set_config(config)
+                return config
+        except (json.JSONDecodeError, OSError) as error:
+            print(f"Помилка читання конфігурації: {error}")
+
+    # 3. Перший запуск — копіюємо конфіг із репозиторію (або дефолт).
+    if BUNDLED_CONFIG_PATH.exists():
+        with BUNDLED_CONFIG_PATH.open("r", encoding="utf-8") as f:
+            config = json.load(f)
+    else:
+        config = dict(DEFAULT_CONFIG)
+    save_guard_config(config)
+    return config
 
 
 def save_guard_config(config: dict) -> None:
-    with GUARD_CONFIG_PATH.open("w", encoding="utf-8") as f:
-        json.dump(config, f, ensure_ascii=False, indent=2)
+    try:
+        with GUARD_CONFIG_PATH.open("w", encoding="utf-8") as f:
+            json.dump(config, f, ensure_ascii=False, indent=2)
+    except OSError as error:
+        print(f"Не вдалося зберегти конфіг локально: {error}")
+    redis_set_config(config)
 
 
 guard_config = load_guard_config()

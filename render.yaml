@@ -1,0 +1,20 @@
+services:
+  - type: worker
+    name: nick-generator-guard
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    envVars:
+      - key: DISCORD_TOKEN
+        sync: false
+      - key: GUARD_CHANNEL_ID
+        value: "1570087256050507956"
+      - key: LOG_CHANNEL_ID
+        value: "1570088059666702497"
+      - key: AUTO_ROLE_ID
+        value: "1570090148606124115"
+      - key: DATA_DIR
+        value: /data
+    disk:
+      name: guard-data
+      mountPath: /data
+      sizeGB: 1
